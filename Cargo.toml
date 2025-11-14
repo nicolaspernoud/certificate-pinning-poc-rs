@@ -12,6 +12,7 @@ hyper = { version = "1.8.0", features = ["full"] }
 hyper-rustls = "0.27.7"
 hyper-util = { version = "0.1.18", features = ["full"] }
 rcgen = "0.14.5"
+reqwest = { version = "0.12.5", features = ["rustls-tls-manual-roots"] }
 rustls = { version = "0.23.35", features = ["ring"] }
 rustls-pemfile = "2.2.0"
 sha2 = "0.10.9"

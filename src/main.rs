@@ -1,8 +1,5 @@
 use anyhow::Result;
 use axum::{Router, routing::post};
-use http_body_util::{BodyExt, Full};
-use hyper::Request;
-use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use rcgen::generate_simple_self_signed;
@@ -10,15 +7,13 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::rustls::ClientConfig;
+use tokio::net::{TcpListener};
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::rustls::{
-    CertificateError, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme,
+    CertificateError, DigitallySignedStruct, Error as RustlsError, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::ring::default_provider,
 };
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::{TlsAcceptor};
 use x509_parser::nom::AsBytes;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -77,15 +72,16 @@ async fn run_server() {
         let app = app.clone();
 
         tokio::spawn(async move {
-            let stream = acceptor.accept(stream).await.unwrap();
-            let io = TokioIo::new(stream);
-            let service = TowerToHyperService::new(app);
+            if let Ok(stream) = acceptor.accept(stream).await {
+                let io = TokioIo::new(stream);
+                let service = TowerToHyperService::new(app);
 
             if let Err(err) = hyper::server::conn::http1::Builder::new()
                 .serve_connection(io, service)
                 .await
             {
                 println!("Error serving connection: {:?}", err);
+            }
             }
         });
     }
@@ -155,45 +151,29 @@ impl ServerCertVerifier for PinnedCertVerifier {
     }
 }
 async fn run_client(spki_hash_path: &str) -> Result<()> {
-    let spki_hash_base64 = fs::read_to_string(spki_hash_path)?;
-    let expected_spki_hash = hex::decode(spki_hash_base64.trim())?;
+    let expected_spki_hash = fs::read_to_string(spki_hash_path)?;
+    let expected_spki_hash = hex::decode(expected_spki_hash.trim())?;
 
-    let verifier = Arc::new(PinnedCertVerifier { expected_spki_hash });
+    let client = reqwest::Client::builder()
+        .use_preconfigured_tls(
+            tokio_rustls::rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier {
+                    expected_spki_hash,
+                }))
+                .with_no_client_auth(),
+        )
+        .build()?;
 
-    let mut root_store = RootCertStore::empty();
-    let certs =
-        rustls_pemfile::certs(&mut &*fs::read("certs/cert.pem")?).collect::<Result<Vec<_>, _>>()?;
-    root_store.add_parsable_certificates(certs);
+    let res = client
+        .post("https://localhost:3000/echo")
+        .body("hello from reqwest")
+        .send()
+        .await?;
 
-    let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
-        .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS12])?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
+    let body = res.text().await?;
+    println!("Response: {}", body);
 
-    let connector = TlsConnector::from(Arc::new(config));
-    let server_name = "localhost".try_into()?;
-
-    let stream = TcpStream::connect("127.0.0.1:3000").await?;
-    let stream = connector.connect(server_name, stream).await?;
-    let io = TokioIo::new(stream);
-
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-    tokio::spawn(async move {
-        if let Err(e) = conn.await {
-            println!("Connection error: {}", e);
-        }
-    });
-
-    let req = Request::builder()
-        .uri("https://localhost:3000/echo")
-        .method("POST")
-        .body(Full::new(Bytes::from("hello")))?;
-
-    let res = sender.send_request(req).await?;
-    let body = res.into_body().collect().await?.to_bytes();
-
-    println!("Response: {}", String::from_utf8_lossy(&body));
     Ok(())
 }
 
